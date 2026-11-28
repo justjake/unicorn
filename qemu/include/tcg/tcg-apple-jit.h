@@ -70,7 +70,11 @@ QEMU_UNUSED_FUNC static inline bool thread_executable()
     return thread_mask() == 1;
 }
 
+/* Checks the thread's JIT protection in debug builds. Release builds compile
+ * it out: the ISB and system register read the check needs would otherwise
+ * run on every translated block entry and API call for a discarded result. */
 static inline void assert_executable(bool executable) {
+#ifndef NDEBUG
     if (!pthread_jit_write_protect_supported_np()) {
         return;
     }
@@ -79,6 +83,9 @@ static inline void assert_executable(bool executable) {
     if (!v) {
         assert(executable == thread_executable());
     }
+#else
+    (void)executable;
+#endif
 }
 
 #else
