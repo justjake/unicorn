@@ -605,6 +605,10 @@ typedef enum uc_control_type {
     // controle if context_save/restore should work with snapshots
     // Write: @args = (int)
     UC_CTL_CONTEXT_MODE,
+    // Configure ARM946 private TCM backing before execution.
+    // Write: uint32_t itcm_bytes, uint64_t itcm_pa,
+    //        uint32_t dtcm_bytes, uint64_t dtcm_pa.
+    UC_CTL_ARM_TCM,
 } uc_control_type;
 
 /*
@@ -688,6 +692,10 @@ See sample_ctl.c for a detailed example.
     uc_ctl(uc, UC_CTL_WRITE(UC_CTL_TCG_BUFFER_SIZE, 1), (size))
 #define uc_ctl_context_mode(uc, mode)                                          \
     uc_ctl(uc, UC_CTL_WRITE(UC_CTL_CONTEXT_MODE, 1), (mode))
+
+#define uc_ctl_arm_tcm(uc, ib, ip, db, dp) \
+    uc_ctl(uc, UC_CTL_WRITE(UC_CTL_ARM_TCM, 4), (uint32_t)(ib), \
+           (uint64_t)(ip), (uint32_t)(db), (uint64_t)(dp))
 
 // Opaque storage for CPU context, used with uc_context_*()
 struct uc_context;
@@ -1501,6 +1509,45 @@ uc_err uc_embedder_tlbi_ack(uc_engine *uc, uint32_t abi, uint64_t owner,
 UNICORN_EXPORT
 uc_err uc_embedder_invalidate_backing(uc_engine *uc, const void *host,
                                       size_t size);
+/* Retire an instruction emulated by an AArch64 replacement hook. The hook
+ * must run on the engine thread at the supplied PC. A native pause after the
+ * hook must resume at the following instruction, even if the block exits. */
+UNICORN_EXPORT
+uc_err uc_embedder_retire_a64_replacement(uc_engine *uc, uint64_t address);
+/* Omit exact accounting from AArch64 block guards until disabled again.
+ * An installed pause handle must keep its address while this is enabled. */
+UNICORN_EXPORT
+uc_err uc_embedder_set_a64_coarse_guard(uc_engine *uc, bool enabled);
+/* Join an AArch64 exclusive domain. The callback returns whether a
+ * store-exclusive may try its native compare-and-swap. */
+enum uc_embedder_exclusive_op {
+    UC_EMBEDDER_EXCLUSIVE_CLEAR = 0,
+    UC_EMBEDDER_EXCLUSIVE_LOAD,
+    UC_EMBEDDER_EXCLUSIVE_CHECK,
+    UC_EMBEDDER_EXCLUSIVE_WRITTEN,
+};
+typedef bool (*uc_embedder_exclusive_t)(void *user, uint64_t physical,
+                                        size_t size, uint32_t operation);
+UNICORN_EXPORT
+uc_err uc_embedder_set_a64_exclusive(uc_engine *uc, uc_embedder_exclusive_t callback,
+                                     void *user);
+/* Code tracking for serialized engines sharing RAM. The page predicate takes
+ * a backing span at TLB fill. The translation callback returns true if the
+ * span added watches. The store callback reports completed writes, or the
+ * footprint of a direct access that may write when completed is false.
+ * Call sync when a peer has added watches since this engine last ran. */
+typedef bool (*uc_embedder_code_span_t)(void *user, const void *backing,
+                                        size_t size);
+typedef void (*uc_embedder_backing_store_t)(void *user, const void *backing,
+                                            size_t size, bool completed);
+UNICORN_EXPORT
+uc_err uc_embedder_set_code_tracking(uc_engine *uc,
+                                      uc_embedder_code_span_t watched,
+                                      uc_embedder_code_span_t translated,
+                                      uc_embedder_backing_store_t store,
+                                      void *user);
+UNICORN_EXPORT
+uc_err uc_embedder_sync_code_tracking(uc_engine *uc);
 UNICORN_EXPORT
 uc_err uc_embedder_set_guard_diagnostics(uc_engine *uc, bool enabled);
 UNICORN_EXPORT

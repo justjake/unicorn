@@ -18,6 +18,10 @@
  * License along with this library; if not, see <http://www.gnu.org/licenses/>.
  */
 
+#ifndef ATOMIC_STORE_COMPLETE
+#define ATOMIC_STORE_COMPLETE() do { } while (0)
+#endif
+
 #if DATA_SIZE == 16
 # define SUFFIX     o
 # define DATA_TYPE  Int128
@@ -83,6 +87,7 @@ ABI_TYPE ATOMIC_NAME(cmpxchg)(CPUArchState *env, target_ulong addr,
     ret = atomic_cmpxchg__nocheck(haddr, cmpv, newv);
 #endif
 #endif
+    ATOMIC_STORE_COMPLETE();
     ATOMIC_MMU_CLEANUP;
     return ret;
 }
@@ -106,6 +111,7 @@ void ATOMIC_NAME(st)(CPUArchState *env, target_ulong addr,
     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;
 
     atomic16_set(haddr, val);
+    ATOMIC_STORE_COMPLETE();
     ATOMIC_MMU_CLEANUP;
 }
 #endif
@@ -119,6 +125,7 @@ ABI_TYPE ATOMIC_NAME(xchg)(CPUArchState *env, target_ulong addr,
 
     ret = *haddr;
     *haddr = val;
+    ATOMIC_STORE_COMPLETE();
     ATOMIC_MMU_CLEANUP;
 
     return ret;
@@ -133,6 +140,7 @@ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;                           \
     DATA_TYPE ret;                                                  \
     ret = atomic_##X((long *)haddr, val);                           \
+    ATOMIC_STORE_COMPLETE();                                        \
     ATOMIC_MMU_CLEANUP;                                             \
     return ret;                                                     \
 }
@@ -145,6 +153,7 @@ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;                           \
     DATA_TYPE ret;                                                  \
     ret = atomic_##X(haddr, val);                                   \
+    ATOMIC_STORE_COMPLETE();                                        \
     ATOMIC_MMU_CLEANUP;                                             \
     return ret;                                                     \
 }
@@ -182,6 +191,7 @@ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
         if (cmp == old)                                          \
             *haddr = new;                                           \
     } while (cmp != old);                                           \
+    ATOMIC_STORE_COMPLETE();                                        \
     ATOMIC_MMU_CLEANUP;                                             \
     return RET;                                                     \
 }
@@ -226,6 +236,7 @@ ABI_TYPE ATOMIC_NAME(cmpxchg)(CPUArchState *env, target_ulong addr,
     ret = atomic_cmpxchg__nocheck(haddr, BSWAP(cmpv), BSWAP(newv));
 #endif
 #endif
+    ATOMIC_STORE_COMPLETE();
     ATOMIC_MMU_CLEANUP;
     return BSWAP(ret);
 }
@@ -250,6 +261,7 @@ void ATOMIC_NAME(st)(CPUArchState *env, target_ulong addr,
     val = BSWAP(val);
     val = BSWAP(val);
     atomic16_set(haddr, val);
+    ATOMIC_STORE_COMPLETE();
     ATOMIC_MMU_CLEANUP;
 }
 #endif
@@ -262,6 +274,7 @@ ABI_TYPE ATOMIC_NAME(xchg)(CPUArchState *env, target_ulong addr,
     ABI_TYPE ret;
     ret = *haddr;
     *haddr = BSWAP(val);
+    ATOMIC_STORE_COMPLETE();
     ATOMIC_MMU_CLEANUP;
     return BSWAP(ret);
 }
@@ -275,6 +288,7 @@ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;                           \
     DATA_TYPE ret;                                                  \
     ret = atomic_##X((long *)haddr, BSWAP(val));                    \
+    ATOMIC_STORE_COMPLETE();                                        \
     ATOMIC_MMU_CLEANUP;                                             \
     return BSWAP(ret);                                              \
 }
@@ -287,6 +301,7 @@ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;                           \
     DATA_TYPE ret;                                                  \
     ret = atomic_##X(haddr, BSWAP(val));                            \
+    ATOMIC_STORE_COMPLETE();                                        \
     ATOMIC_MMU_CLEANUP;                                             \
     return BSWAP(ret);                                              \
 }
@@ -322,6 +337,7 @@ ABI_TYPE ATOMIC_NAME(X)(CPUArchState *env, target_ulong addr,       \
         if (ldn == ldo)                                             \
             *haddr = BSWAP(new);                                    \
     } while (ldo != ldn);                                           \
+    ATOMIC_STORE_COMPLETE();                                        \
     ATOMIC_MMU_CLEANUP;                                             \
     return RET;                                                     \
 }

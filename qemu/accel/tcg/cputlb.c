@@ -431,15 +431,16 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
                                              uint16_t idxmap)
 {
     CPUArchState *env = cpu->env_ptr;
-    int mmu_idx;
+    uint16_t work = idxmap & env_tlb(env)->c.dirty;
 
-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
-        if ((idxmap >> mmu_idx) & 1) {
-            tlb_flush_page_locked(env, mmu_idx, addr);
-        }
+    for (; work != 0; work &= work - 1) {
+        int mmu_idx = ctz32(work);
+        tlb_flush_page_locked(env, mmu_idx, addr);
     }
 
-    tb_flush_jmp_cache(cpu, addr);
+    if (!cpu->uc->embedder_keep_code_caches) {
+        tb_flush_jmp_cache(cpu, addr);
+    }
 }
 
 /**
@@ -621,6 +622,15 @@ void tlb_protect_code(struct uc_struct *uc, ram_addr_t ram_addr)
 {
     cpu_physical_memory_test_and_clear_dirty(ram_addr, TARGET_PAGE_SIZE,
                                              DIRTY_MEMORY_CODE);
+    /* embedder: Unicorn keeps no dirty bitmap. A page's first translation
+       puts this processor's write entries for it, under every alias, back on
+       the slow path, so a store that rewrites the new code is seen. */
+    if (uc->cpu) {
+        ram_addr_t page = ram_addr & TARGET_PAGE_MASK;
+        tlb_reset_dirty(uc->cpu,
+                        (uintptr_t)qemu_map_ram_ptr(uc, NULL, page),
+                        TARGET_PAGE_SIZE);
+    }
 }
 
 /* update the TLB so that writes in physical page 'phys_addr' are no longer
@@ -778,9 +788,11 @@ void tlb_reset_dirty_by_vaddr(CPUState *cpu, target_ulong start1, target_ulong l
 
 /* Called with tlb_c.lock held */
 static inline void tlb_set_dirty1_locked(CPUTLBEntry *tlb_entry,
+                                         const CPUIOTLBEntry *iotlb_entry,
                                          target_ulong vaddr)
 {
-    if (tlb_entry->addr_write == (vaddr | TLB_NOTDIRTY)) {
+    if (tlb_entry->addr_write == (vaddr | TLB_NOTDIRTY) &&
+        !iotlb_entry->embedder_code) {
         tlb_entry->addr_write = vaddr;
     }
 }
@@ -799,13 +811,16 @@ void tlb_set_dirty(CPUState *cpu, target_ulong vaddr)
 
     vaddr &= TARGET_PAGE_MASK;
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
-        tlb_set_dirty1_locked(tlb_entry(env, mmu_idx, vaddr), vaddr);
+        uintptr_t index = tlb_index(env, mmu_idx, vaddr);
+        tlb_set_dirty1_locked(tlb_entry(env, mmu_idx, vaddr),
+                              &env_tlb(env)->d[mmu_idx].iotlb[index], vaddr);
     }
 
     for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+        CPUTLBDesc *desc = &env_tlb(env)->d[mmu_idx];
         int k;
         for (k = 0; k < CPU_VTLB_SIZE; k++) {
-            tlb_set_dirty1_locked(&env_tlb(env)->d[mmu_idx].vtable[k], vaddr);
+            tlb_set_dirty1_locked(&desc->vtable[k], &desc->viotlb[k], vaddr);
         }
     }
 }
@@ -908,10 +923,10 @@ static bool embedder_device_access_page(struct embedder_hook_page *e,
 static bool embedder_watched(struct uc_struct *uc, hwaddr first, hwaddr last)
 {
     hwaddr page;
-    if (uc->embedder_watch == NULL)
+    if (!uc->embedder_watch && !uc->embedder_high_watches)
         return false;
     for (page = first >> 10; page <= last >> 10; page++) {
-        if (uc->embedder_watch[page >> 3] & (1 << (page & 7)))
+        if (embedder_page_watched(uc, page))
             return true;
     }
     return false;
@@ -962,10 +977,84 @@ static bool embedder_flat_overlaps(struct uc_struct *uc, int which,
     for (i = 0; i < f->n; i++) {
         const struct embedder_flat_hook *h = &f->h[i];
         if ((h->begin > h->end || (h->begin <= last && h->end >= first)) &&
-            (!h->watched || embedder_watched(uc, first, last)))
+            (!h->watched || (which == 1 && uc->embedder_watch_all_stores) ||
+             embedder_watched(uc, first, last)))
             return true;
     }
     return false;
+}
+
+/* embedder: the live hooks of `which` (0 read and read-after, 1 write) as
+   bits, rebuilt when a hook joins or leaves the lists. NULL when there are
+   more than 64. */
+static struct embedder_hook_bits *embedder_hook_bits(struct uc_struct *uc, int which)
+{
+    struct embedder_hook_bits *b = &uc->embedder_bits[which];
+    int lists[2] = { which ? UC_HOOK_MEM_WRITE_IDX : UC_HOOK_MEM_READ_IDX,
+                     which ? -1 : UC_HOOK_MEM_READ_AFTER_IDX };
+
+    if (likely(uc->embedder_hook_list_gen &&
+               b->list_gen == uc->embedder_hook_list_gen)) {
+        return b->n <= 64 ? b : NULL;
+    }
+    b->n = 0;
+    b->watched = 0;
+    for (int i = 0; i < 2; i++) {
+        struct list_item *cur;
+        if (lists[i] < 0) {
+            continue;
+        }
+        for (cur = uc->hook[lists[i]].head; cur != NULL; cur = cur->next) {
+            struct hook *hook = (struct hook *)cur->data;
+            if (hook->to_delete) {
+                continue;
+            }
+            if (b->n < 64) {
+                b->h[b->n] = hook;
+                if (hook->embedder_watched) {
+                    b->watched |= UINT64_C(1) << b->n;
+                }
+            }
+            b->n++;
+        }
+    }
+    b->list_gen = uc->embedder_hook_list_gen;
+    return b->n <= 64 ? b : NULL;
+}
+
+/* embedder: embedder_flat_overlaps over the page [page, last], from the
+   hooks that can match it. Which hooks those are changes only with the hook
+   lists; their watched state is applied on each call. */
+static bool embedder_page_overlaps(struct uc_struct *uc, int which,
+                                   hwaddr page, hwaddr last)
+{
+    struct embedder_hook_bits *b = embedder_hook_bits(uc, which);
+    struct embedder_mask_page *m;
+
+    if (!b) {
+        return embedder_flat_overlaps(uc, which, page, last);
+    }
+    m = &uc->embedder_mask_pages[which][(page >> TARGET_PAGE_BITS) & (UC_EMBEDDER_PAGE_CACHE - 1)];
+    if (unlikely(!(m->list_gen == b->list_gen && m->page == page))) {
+        m->page = page;
+        m->list_gen = b->list_gen;
+        m->mask = 0;
+        for (size_t i = 0; i < b->n; i++) {
+            const struct hook *hook = b->h[i];
+            if (hook->begin > hook->end ||
+                (hook->begin <= last && hook->end >= page)) {
+                m->mask |= UINT64_C(1) << i;
+            }
+        }
+    }
+    if (m->mask & ~b->watched) {
+        return true;
+    }
+    if (!(m->mask & b->watched)) {
+        return false;
+    }
+    return (which == 1 && uc->embedder_watch_all_stores) ||
+           embedder_watched(uc, page, last);
 }
 
 /* embedder: watchpoint flags that route a page's data accesses to the slow path,
@@ -980,9 +1069,9 @@ static int embedder_page_hook_flags(struct uc_struct *uc, hwaddr page)
                e->page == page)) {
         return e->flags;
     }
-    if (embedder_flat_overlaps(uc, 0, page, last))
+    if (embedder_page_overlaps(uc, 0, page, last))
         flags |= BP_MEM_READ;
-    if (embedder_flat_overlaps(uc, 1, page, last))
+    if (embedder_page_overlaps(uc, 1, page, last))
         flags |= BP_MEM_WRITE;
     e->page = page;
     e->gen = uc->embedder_hook_gen;
@@ -1001,9 +1090,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
                              hwaddr paddr, MemTxAttrs attrs, int prot,
                              int mmu_idx, target_ulong size)
 {
-#ifdef TARGET_ARM
     struct uc_struct *uc = cpu->uc;
-#endif
     CPUArchState *env = cpu->env_ptr;
     CPUTLB *tlb = env_tlb(env);
     CPUTLBDesc *desc = &tlb->d[mmu_idx];
@@ -1017,7 +1104,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
     target_ulong vaddr_page;
     int asidx = cpu_asidx_from_attrs(cpu, attrs);
     int wp_flags;
-    bool is_ram;
+    bool is_ram, tracked = false;
 
     // assert_cpu_is_self(cpu);
 
@@ -1088,10 +1175,21 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
                    every page it sees translated, in every engine and alias, so
                    only watched pages can hold translated code; others keep the
                    store fast path. An engine without declared watches keeps
-                   QEMU's code-write detection on every page holding code. */
+                   QEMU's code-write detection on every page holding code: a
+                   page's first translation re-arms its entries
+                   (tlb_protect_code). */
                 if (!cpu->uc->embedder_page_hooks || cpu->uc->snapshot_level != 0 ||
-                    cpu->uc->embedder_watch == NULL ||
+                    (!cpu->uc->embedder_watch && !cpu->uc->embedder_high_watches &&
+                     tb_page_holds_code(cpu->uc, iotlb)) ||
                     embedder_watched(cpu->uc, paddr_page, paddr_page + TARGET_PAGE_SIZE - 1)) {
+                    write_address |= TLB_NOTDIRTY;
+                }
+            }
+            if (!section->readonly && cpu->uc->embedder_backing_watched) {
+                JIT_CALLBACK_GUARD_VAR(tracked, cpu->uc->embedder_backing_watched(
+                    cpu->uc->embedder_code_tracking_user,
+                    (const void *)addend, TARGET_PAGE_SIZE));
+                if (tracked) {
                     write_address |= TLB_NOTDIRTY;
                 }
             }
@@ -1154,6 +1252,7 @@ void tlb_set_page_with_attrs(CPUState *cpu, target_ulong vaddr,
      */
     desc->iotlb[index].addr = iotlb - vaddr_page;
     desc->iotlb[index].attrs = attrs;
+    desc->iotlb[index].embedder_code = tracked;
 
     /* Now calculate the new entry */
     tn.addend = addend - vaddr_page;
@@ -1498,11 +1597,20 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
     // - have memory hooks installed
     // - or doing snapshot
     // , then never clean the tlb
-    if (!(!mr || (tlbe->addr_write != -1 && mr->priority < cpu->uc->snapshot_level)) &&
+    if (!iotlbentry->embedder_code &&
+            !(!mr || (tlbe->addr_write != -1 && mr->priority < cpu->uc->snapshot_level)) &&
             !(tlbe->addr_code != -1) &&
             !uc_mem_hook_installed(cpu->uc, tlbe->paddr | (mem_vaddr & ~TARGET_PAGE_MASK))) {
         tlb_set_dirty(cpu, mem_vaddr);
     }
+}
+
+static inline void embedder_report_backing_store(struct uc_struct *uc,
+                                                 const void *host, size_t size,
+                                                 bool completed)
+{
+    JIT_CALLBACK_GUARD(uc->embedder_backing_store(
+        uc->embedder_code_tracking_user, host, size, completed));
 }
 
 /*
@@ -1580,6 +1688,10 @@ void *probe_access(CPUArchState *env, target_ulong addr, int size,
         /* Handle clean RAM pages.  */
         if (tlb_addr & TLB_NOTDIRTY) {
             notdirty_write(env_cpu(env), addr, size, iotlbentry, retaddr, entry);
+        }
+        if (access_type == MMU_DATA_STORE && iotlbentry->embedder_code) {
+            embedder_report_backing_store(env->uc, (void *)((uintptr_t)addr + entry->addend),
+                                          size, false);
         }
     }
 
@@ -1687,7 +1799,8 @@ void *tlb_vaddr_to_host(CPUArchState *env, abi_ptr addr,
 /* Probe for a read-modify-write atomic operation.  Do not allow unaligned
  * operations, or io operations to proceed.  Return the host address.  */
 static void *atomic_mmu_lookup(CPUArchState *env, target_ulong addr,
-                               TCGMemOpIdx oi, uintptr_t retaddr)
+                               TCGMemOpIdx oi, uintptr_t retaddr,
+                               bool *tracked)
 {
 #ifdef TARGET_ARM
     struct uc_struct *uc = env->uc;
@@ -1738,8 +1851,13 @@ static void *atomic_mmu_lookup(CPUArchState *env, target_ulong addr,
         goto stop_the_world;
     }
 
-    /* Let the guest notice RMW on a write-only page.  */
-    if (unlikely(tlbe->addr_read != (tlb_addr & ~TLB_NOTDIRTY))) {
+    /*
+     * Let the guest notice RMW on a write-only page. The embedder can
+     * watch just one access direction. Those flags do not change the
+     * mapping's identity and must not force EXCP_ATOMIC on ordinary RAM.
+     */
+    if (unlikely((tlbe->addr_read & ~TLB_WATCHPOINT) !=
+                 (tlb_addr & ~(TLB_NOTDIRTY | TLB_WATCHPOINT)))) {
         tlb_fill(env_cpu(env), addr, 1 << s_bits, MMU_DATA_LOAD,
                  mmu_idx, retaddr);
         /* Since we don't support reads and writes to different addresses,
@@ -1748,11 +1866,19 @@ static void *atomic_mmu_lookup(CPUArchState *env, target_ulong addr,
         goto stop_the_world;
     }
 
+    if (unlikely((tlbe->addr_read | tlb_addr) & TLB_WATCHPOINT)) {
+        CPUIOTLBEntry *iotlbentry = &env_tlb(env)->d[mmu_idx].iotlb[index];
+        cpu_check_watchpoint(env_cpu(env), addr, 1 << s_bits,
+                             iotlbentry->attrs, BP_MEM_ACCESS, retaddr);
+    }
+
     hostaddr = (void *)((uintptr_t)addr + tlbe->addend);
 
+    *tracked = false;
     if (unlikely(tlb_addr & TLB_NOTDIRTY)) {
-        notdirty_write(env_cpu(env), addr, 1 << s_bits,
-                       &env_tlb(env)->d[mmu_idx].iotlb[index], retaddr, tlbe);
+        CPUIOTLBEntry *iotlbentry = &env_tlb(env)->d[mmu_idx].iotlb[index];
+        notdirty_write(env_cpu(env), addr, 1 << s_bits, iotlbentry, retaddr, tlbe);
+        *tracked = iotlbentry->embedder_code;
     }
 
     return hostaddr;
@@ -2510,6 +2636,9 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
                 continue;
             if (!HOOK_BOUND_CHECK(hook, paddr))
                 continue;
+            if (hook->embedder_watched && !uc->embedder_watch_all_stores &&
+                !embedder_watched(uc, paddr, paddr + (size ? size - 1 : 0)))
+                continue;
             // embedder: watched store hooks may skip the PC restore
             if (!synced && !uc->skip_sync_pc_on_exit &&
                 !(uc->embedder_write_hook_no_pc_sync && hook->embedder_watched) && retaddr) {
@@ -2690,6 +2819,9 @@ store_helper(CPUArchState *env, target_ulong addr, uint64_t val,
             store_memop(haddr, val, op ^ MO_BSWAP);
         } else {
             store_memop(haddr, val, op);
+        }
+        if (iotlbentry->embedder_code) {
+            embedder_report_backing_store(uc, haddr, size, true);
         }
         return;
     }
@@ -2897,9 +3029,15 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
 #define EXTRA_ARGS     , TCGMemOpIdx oi, uintptr_t retaddr
 #define ATOMIC_NAME(X) \
     HELPER(glue(glue(glue(atomic_ ## X, SUFFIX), END), _mmu))
-#define ATOMIC_MMU_DECLS
-#define ATOMIC_MMU_LOOKUP atomic_mmu_lookup(env, addr, oi, retaddr)
+#define ATOMIC_MMU_DECLS bool tracked
+#define ATOMIC_MMU_LOOKUP atomic_mmu_lookup(env, addr, oi, retaddr, &tracked)
 #define ATOMIC_MMU_CLEANUP
+#define ATOMIC_STORE_COMPLETE()                                     \
+    do {                                                            \
+        if (tracked) {                                              \
+            embedder_report_backing_store(env->uc, haddr, DATA_SIZE, true); \
+        }                                                           \
+    } while (0)
 #define ATOMIC_MMU_IDX   get_mmuidx(oi)
 
 #define DATA_SIZE 1
@@ -2928,7 +3066,7 @@ void cpu_stq_data(CPUArchState *env, target_ulong ptr, uint64_t val)
 #undef ATOMIC_MMU_LOOKUP
 #define EXTRA_ARGS         , TCGMemOpIdx oi
 #define ATOMIC_NAME(X)     HELPER(glue(glue(atomic_ ## X, SUFFIX), END))
-#define ATOMIC_MMU_LOOKUP  atomic_mmu_lookup(env, addr, oi, GETPC())
+#define ATOMIC_MMU_LOOKUP  atomic_mmu_lookup(env, addr, oi, GETPC(), &tracked)
 
 #define DATA_SIZE 1
 #include "atomic_template.h"

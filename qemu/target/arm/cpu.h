@@ -319,6 +319,8 @@ typedef struct CPUARMState {
         };
         uint32_t pmsav5_data_ap; /* PMSAv5 MPU data access permissions */
         uint32_t pmsav5_insn_ap; /* PMSAv5 MPU insn access permissions */
+        uint32_t arm9_itcm_region;
+        uint32_t arm9_dtcm_region;
         uint64_t hcr_el2; /* Hypervisor configuration register */
         uint64_t scr_el3; /* Secure configuration register.  */
         union { /* Fault status registers.  */
@@ -788,6 +790,13 @@ struct ARMCPU {
 
     /* CPU has memory protection unit */
     bool has_mpu;
+    /* ARM946 tightly-coupled SRAM backing configured by the embedding API. */
+    bool arm9_tcm;
+    bool arm9_tcm_configured;
+    uint32_t arm9_itcm_bytes;
+    uint32_t arm9_dtcm_bytes;
+    uint64_t arm9_itcm_base;
+    uint64_t arm9_dtcm_base;
     /* PMSAv7 MPU number of supported regions */
     uint32_t pmsav7_dregion;
     /* v8M SAU number of supported regions */
@@ -3222,6 +3231,7 @@ FIELD(TBFLAG_A64, BT, 9, 1)
 FIELD(TBFLAG_A64, BTYPE, 10, 2)         /* Not cached. */
 FIELD(TBFLAG_A64, TBID, 12, 2)
 FIELD(TBFLAG_A64, UNPRIV, 14, 1)
+FIELD(TBFLAG_A64, TSW, 15, 1)           /* Set/way cache maintenance traps. */
 
 /**
  * cpu_mmu_index:

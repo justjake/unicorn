@@ -1531,9 +1531,15 @@ static void memory_map_init(struct uc_struct *uc)
 }
 
 /* physical memory access (slow version, mainly for debug) */
-static void invalidate_and_set_dirty(MemoryRegion *mr, hwaddr addr,
+static void embedder_report_physical_store(MemoryRegion *mr, hwaddr addr,
                                      hwaddr length)
 {
+    struct uc_struct *uc = mr->uc;
+    if (uc->embedder_backing_store) {
+        JIT_CALLBACK_GUARD(uc->embedder_backing_store(
+            uc->embedder_code_tracking_user,
+            qemu_map_ram_ptr(uc, mr->ram_block, addr), length, true));
+    }
 }
 
 static int memory_access_size(MemoryRegion *mr, unsigned l, hwaddr addr)
@@ -1598,6 +1604,7 @@ static MemTxResult flatview_write_continue(struct uc_struct *uc, FlatView *fv, h
             /* RAM case */
             ram_ptr = qemu_ram_ptr_length(fv->root->uc, mr->ram_block, addr1, &l, false);
             memcpy(ram_ptr, buf, l);
+            embedder_report_physical_store(mr, addr1, l);
         }
 
         if (release_lock) {
@@ -1776,6 +1783,7 @@ static inline MemTxResult address_space_write_rom_internal(AddressSpace *as,
             switch (type) {
             case WRITE_DATA:
                 memcpy(ram_ptr, buf, l);
+                embedder_report_physical_store(mr, addr1, l);
                 break;
             case FLUSH_CACHE:
                 flush_icache_range((uintptr_t)ram_ptr, (uintptr_t)ram_ptr + l);
@@ -1944,7 +1952,7 @@ void address_space_unmap(AddressSpace *as, void *buffer, hwaddr len,
         mr = memory_region_from_host(as->uc, buffer, &addr1);
         assert(mr != NULL);
         if (is_write) {
-            invalidate_and_set_dirty(mr, addr1, access_len);
+            embedder_report_physical_store(mr, addr1, access_len);
         }
         return;
     }

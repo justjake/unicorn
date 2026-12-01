@@ -350,6 +350,7 @@ uc_err uc_open(uc_arch arch, uc_mode mode, uc_engine **result)
 
         /* qemu/exec.c: phys_map_node_reserve() */
         uc->alloc_hint = 16;
+        uc->embedder_tb_epoch = 1;
         uc->errnum = UC_ERR_OK;
         uc->arch = arch;
         uc->mode = mode;
@@ -541,6 +542,9 @@ uc_err uc_close(uc_engine *uc)
     uc->embedder_translation_timing = NULL;
 
     g_free(uc->embedder_watch);
+    if (uc->embedder_high_watches) {
+        g_hash_table_destroy(uc->embedder_high_watches);
+    }
     g_free(uc->embedder_flat[0].h);
     g_free(uc->embedder_flat[1].h);
     if (uc->embedder_io_pcs) {
@@ -1111,6 +1115,7 @@ static void clear_deleted_hooks(uc_engine *uc)
     /* The cached hook matches change only when a hook leaves the lists. */
     if (uc->hooks_to_del.head != NULL) {
         uc->embedder_hook_gen++;
+        uc->embedder_hook_list_gen++;
     }
     for (cur = uc->hooks_to_del.head;
          cur != NULL && (hook = (struct hook *)cur->data); cur = cur->next) {
@@ -1247,7 +1252,19 @@ uc_err uc_emu_start(uc_engine *uc, uint64_t begin, uint64_t until,
 #endif
     }
     uc->skip_sync_pc_on_exit = false;
+    uc->embedder_a64_replacement_retired = false;
     uc->stop_request = false;
+
+    // embedder: a pause requested through uc_emu_request_pause that raced this
+    // run's stop_request reset is still outstanding. Consume it here, after
+    // the reset and before any translation runs, and leave without entering
+    // the guest. The level advanced above is given back, as this run never
+    // entered it.
+    if (__atomic_exchange_n(&uc->pending_stop, 0, __ATOMIC_SEQ_CST)) {
+        uc->nested_level--;
+        uc->emulation_done = true;
+        return UC_ERR_OK;
+    }
 
     uc->emu_count = count;
     // A translation-filter owner manages its own instruction entries. Keep
@@ -1331,6 +1348,28 @@ uc_err uc_emu_stop(uc_engine *uc)
     uc_err err = break_translation_loop(uc);
     restore_jit_state(uc);
     return err;
+}
+
+// embedder: request a pause from another thread. A same-thread uc_emu_stop
+// sets stop_request, which the next uc_emu_start clears on entry, so a request
+// raised just before a run begins would be lost. This entry point records the
+// request where uc_emu_start looks for it, with sequential consistency against
+// the exchange there, and wakes a run that is already executing: cpu_exit sets
+// the decrementer's high half to -1, which every translation block's entry test
+// reads. uc_emu_stop keeps its same-thread semantics.
+UNICORN_EXPORT
+uc_err uc_emu_request_pause(uc_engine *uc)
+{
+    // No UC_INIT: its JIT write-protection bookkeeping (nested and the
+    // thread's executable state) is per engine and unsynchronized, so
+    // entering it from this thread while the owner enters or leaves a run
+    // corrupts the owner's state. Only an initialized engine can be running,
+    // and cpu_exit writes CPU state, not translated code.
+    __atomic_store_n(&uc->pending_stop, 1, __ATOMIC_SEQ_CST);
+    if (uc->init_done && uc->cpu) {
+        cpu_exit(uc->cpu);
+    }
+    return UC_ERR_OK;
 }
 
 // return target index where a memory region at the address exists, or could be
@@ -2017,6 +2056,9 @@ uc_err uc_hook_add(uc_engine *uc, uc_hook *hh, int type, void *callback,
         return UC_ERR_NOMEM;
     }
 
+    // embedder: the hook lists change below
+    uc->embedder_hook_list_gen++;
+
     hook->begin = begin;
     hook->end = end;
     hook->type = type;
@@ -2147,6 +2189,7 @@ uc_err uc_hook_del(uc_engine *uc, uc_hook hh)
     UC_INIT(uc);
 
     uc->embedder_hook_gen++;
+    uc->embedder_hook_list_gen++;
 
     // we can't dereference hook->type if hook is invalid
     // so for now we need to iterate over all possible types to remove the hook
@@ -2289,10 +2332,10 @@ static void uc_tracecode_hooks(int32_t size, uc_hook_idx index, void *handle,
     // needs the embedder's own settlement.
     if (index == UC_HOOK_BLOCK_IDX && (size & 0x40000000) &&
         uc->embedder_acct.enabled == 1) {
-        int64_t count = (size & 0x3fffffff) >> 2;
+        int64_t count = (size & 0x1fffffff) >> 2;
         if (uc->embedder_acct.budget >= count &&
             address >= 0 &&
-            (uint64_t)address + (size & 0x3fffffff) <= (UINT64_C(1) << 32)) {
+            (uint64_t)address + (size & 0x1fffffff) <= (UINT64_C(1) << 32)) {
             uc->embedder_acct.budget -= count;
             uc->embedder_acct.ring[uc->embedder_acct.head++ & uc->embedder_acct.mask] =
                 ((uint64_t)(uint32_t)address << 32) | (uint64_t)count;
@@ -3144,6 +3187,27 @@ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...)
         break;
     }
 
+    case UC_CTL_ARM_TCM:
+#ifdef UNICORN_HAS_ARM
+        if (uc->arch != UC_ARCH_ARM || rw != UC_CTL_IO_WRITE ||
+            uc->nested_level || uc->embedder_ever_executed) {
+            err = UC_ERR_ARG;
+            break;
+        }
+        UC_INIT(uc);
+        {
+            uint32_t ib = va_arg(args, uint32_t);
+            uint64_t ip = va_arg(args, uint64_t);
+            uint32_t db = va_arg(args, uint32_t);
+            uint64_t dp = va_arg(args, uint64_t);
+            err = arm_tcm_configure(uc, ib, ip, db, dp);
+        }
+        restore_jit_state(uc);
+#else
+        err = UC_ERR_ARCH;
+#endif
+        break;
+
     case UC_CTL_CONTEXT_MODE:
 
         UC_INIT(uc);
@@ -3261,12 +3325,80 @@ static void embedder_flush_tlb_flags(struct uc_struct *uc)
     uc->embedder_keep_code_caches = false;
 }
 
+UNICORN_EXPORT
+uc_err uc_embedder_retire_a64_replacement(uc_engine *uc, uint64_t address)
+{
+    if (uc->arch != UC_ARCH_ARM64 || !uc->nested_level ||
+        !uc->embedder_insn_filter || (address & 3) || uc->get_pc(uc) != address) {
+        return UC_ERR_ARG;
+    }
+    uc->set_pc(uc, address + 4);
+    uc->embedder_a64_replacement_retired = true;
+    return UC_ERR_OK;
+}
+
+UNICORN_EXPORT
+uc_err uc_embedder_set_a64_exclusive(uc_engine *uc, uc_embedder_exclusive_t callback,
+                                     void *user)
+{
+    if (uc->arch != UC_ARCH_ARM64 || uc->nested_level != 0) {
+        return UC_ERR_ARG;
+    }
+    UC_INIT(uc);
+    uc->embedder_a64_exclusive = callback;
+    uc->embedder_a64_exclusive_user = user;
+    uc->tb_flush(uc);
+    restore_jit_state(uc);
+    return UC_ERR_OK;
+}
+
+UNICORN_EXPORT
+uc_err uc_embedder_set_code_tracking(uc_engine *uc,
+                                      uc_embedder_code_span_t watched,
+                                      uc_embedder_code_span_t translated,
+                                      uc_embedder_backing_store_t store,
+                                      void *user)
+{
+    if ((watched || translated || store) && !(watched && translated && store)) {
+        return UC_ERR_ARG;
+    }
+    UC_INIT(uc);
+    uc->embedder_backing_watched = watched;
+    uc->embedder_backing_translated = translated;
+    uc->embedder_backing_store = store;
+    uc->embedder_code_tracking_user = user;
+    uc->tb_flush(uc);
+    embedder_flush_tlb_flags(uc);
+    restore_jit_state(uc);
+    return UC_ERR_OK;
+}
+
+UNICORN_EXPORT
+uc_err uc_embedder_sync_code_tracking(uc_engine *uc)
+{
+    UC_INIT(uc);
+    embedder_flush_tlb_flags(uc);
+    restore_jit_state(uc);
+    return UC_ERR_OK;
+}
+
 // embedder: skip the guest-PC restore before memory-write hooks. Callers whose
 // write hooks never read the PC avoid a TB lookup per hooked store.
 UNICORN_EXPORT
 uc_err uc_embedder_set_write_hook_pc_sync(uc_engine *uc, bool sync)
 {
     uc->embedder_write_hook_no_pc_sync = !sync;
+    return UC_ERR_OK;
+}
+
+// Observe ordinary RAM stores without treating them as device accesses.
+UNICORN_EXPORT
+uc_err uc_embedder_watch_all_stores(uc_engine *uc, bool enabled)
+{
+    UC_INIT(uc);
+    uc->embedder_watch_all_stores = enabled;
+    embedder_flush_tlb_flags(uc);
+    restore_jit_state(uc);
     return UC_ERR_OK;
 }
 
@@ -3321,6 +3453,21 @@ uc_err uc_embedder_set_hook_watched(uc_engine *uc, uc_hook hh, bool watched)
     UC_INIT(uc);
     if (hook->embedder_watched != watched) {
         hook->embedder_watched = watched;
+        for (int i = 0; i < 2; i++) {
+            struct embedder_hook_bits *b = &uc->embedder_bits[i];
+            if (b->list_gen != uc->embedder_hook_list_gen) {
+                continue;
+            }
+            for (size_t j = 0; j < b->n && j < 64; j++) {
+                if (b->h[j] == hook) {
+                    if (watched) {
+                        b->watched |= UINT64_C(1) << j;
+                    } else {
+                        b->watched &= ~(UINT64_C(1) << j);
+                    }
+                }
+            }
+        }
         uc->embedder_hook_gen++;
         embedder_flush_tlb_flags(uc);
     }
@@ -3328,94 +3475,95 @@ uc_err uc_embedder_set_hook_watched(uc_engine *uc, uc_hook hh, bool watched)
     return UC_ERR_OK;
 }
 
-// embedder: watch the 1 KiB physical pages covering [address, address + size).
+static guint embedder_watch_hash(gconstpointer key)
+{
+    uint64_t page = *(const uint64_t *)key;
+    return (guint)(page ^ (page >> 32));
+}
+
+static gboolean embedder_watch_equal(gconstpointer left, gconstpointer right)
+{
+    return *(const uint64_t *)left == *(const uint64_t *)right;
+}
+
+// Update the 1 KiB physical pages covering [address, address + size).
+static uc_err embedder_set_watch(uc_engine *uc, uint64_t address,
+                                 uint64_t size, bool watch)
+{
+    uint64_t page, end;
+    bool changed = false;
+
+    UC_INIT(uc);
+    if (size == 0 || size - 1 > UINT32_MAX ||
+        size - 1 > UINT64_MAX - address) {
+        restore_jit_state(uc);
+        return UC_ERR_ARG;
+    }
+    end = (address + size - 1) >> 10;
+    for (page = address >> 10; page <= end; page++) {
+        if (embedder_page_watched(uc, page) == watch)
+            continue;
+        if (page < EMBEDDER_WATCH_LOW_PAGES) {
+            if (!uc->embedder_watch)
+                uc->embedder_watch = g_malloc0(EMBEDDER_WATCH_LOW_PAGES >> 3);
+            uc->embedder_watch[page >> 3] ^= 1u << (page & 7);
+        } else if (watch) {
+            uint64_t *key = g_malloc(sizeof(*key));
+            *key = page;
+            if (!uc->embedder_high_watches) {
+                uc->embedder_high_watches = g_hash_table_new_full(
+                    embedder_watch_hash, embedder_watch_equal, g_free, NULL);
+            }
+            g_hash_table_insert(uc->embedder_high_watches, key, key);
+        } else {
+            g_hash_table_remove(uc->embedder_high_watches, &page);
+        }
+        changed = true;
+    }
+    if (changed) {
+        uc->embedder_hook_gen++;
+        embedder_flush_tlb_flags(uc);
+    }
+    restore_jit_state(uc);
+    return UC_ERR_OK;
+}
+
 UNICORN_EXPORT
 uc_err uc_embedder_watch(uc_engine *uc, uint64_t address, uint64_t size)
 {
-    uint64_t page;
-    bool changed = false;
-    UC_INIT(uc);
-    if (size == 0 || address + size - 1 > 0xffffffffULL) {
-        restore_jit_state(uc);
-        return UC_ERR_ARG;
-    }
-    if (uc->embedder_watch == NULL) {
-        uc->embedder_watch = g_malloc0(1 << 19);
-    }
-    for (page = address >> 10; page <= (address + size - 1) >> 10; page++) {
-        if (!(uc->embedder_watch[page >> 3] & (1 << (page & 7)))) {
-            uc->embedder_watch[page >> 3] |= 1 << (page & 7);
-            changed = true;
-        }
-    }
-    if (changed) {
-        uc->embedder_hook_gen++;
-        embedder_flush_tlb_flags(uc);
-    }
-    restore_jit_state(uc);
-    return UC_ERR_OK;
+    return embedder_set_watch(uc, address, size, true);
 }
 
-// embedder: retire physical page watches after the embedder releases its last
-// dependency. The embedder retains watches needed by code or reservations.
 UNICORN_EXPORT
 uc_err uc_embedder_unwatch(uc_engine *uc, uint64_t address, uint64_t size)
 {
-    uint64_t page;
-    bool changed = false;
-    UC_INIT(uc);
-    if (size == 0 || address > 0xffffffffULL ||
-        size - 1 > 0xffffffffULL - address) {
-        restore_jit_state(uc);
-        return UC_ERR_ARG;
-    }
-    if (uc->embedder_watch != NULL) {
-        for (page = address >> 10; page <= (address + size - 1) >> 10; page++) {
-            if (uc->embedder_watch[page >> 3] & (1 << (page & 7))) {
-                uc->embedder_watch[page >> 3] &= ~(1 << (page & 7));
-                changed = true;
-            }
-        }
-    }
-    if (changed) {
-        uc->embedder_hook_gen++;
-        embedder_flush_tlb_flags(uc);
-    }
-    restore_jit_state(uc);
-    return UC_ERR_OK;
+    return embedder_set_watch(uc, address, size, false);
 }
 
-// embedder: whether a store into [address, address + size) is certain to
-// reach watched write hooks in page hooks mode: every target page the range
-// touches holds a watched 1 KiB page, so its stores always take the slow
-// path. A store into another page reaches those hooks only when it takes
-// the slow path for a reason of the engine's own, such as a TLB miss, and
-// the same store done again may not.
+// Every target page touched by the store must contain a watched 1 KiB page
+// for the store to reach the watched hooks even when its TLB entry is cached.
 UNICORN_EXPORT
 bool uc_embedder_store_watched(uc_engine *uc, uint64_t address, uint64_t size)
 {
-    uint64_t last = address + size - 1;
-    uint64_t target, page;
+    uint64_t mask = uc->target_page_align;
+    uint64_t target, last, page;
 
-    if (uc->embedder_watch == NULL || size == 0 || last < address ||
-        last > 0xffffffffULL) {
+    if ((!uc->embedder_watch && !uc->embedder_high_watches) ||
+        size == 0 || size - 1 > UINT64_MAX - address) {
         return false;
     }
-    for (target = address & ~(uint64_t)uc->target_page_align; target <= last;
-         target += uc->target_page_size) {
+    last = (address + size - 1) & ~mask;
+    for (target = address & ~mask;; target += uc->target_page_size) {
         bool watched = false;
-        for (page = target >> 10;
-             page <= (target + uc->target_page_align) >> 10; page++) {
-            if (uc->embedder_watch[page >> 3] & (1 << (page & 7))) {
+        for (page = target >> 10; page <= (target | mask) >> 10; page++) {
+            if (embedder_page_watched(uc, page)) {
                 watched = true;
                 break;
             }
         }
-        if (!watched) {
-            return false;
-        }
+        if (!watched || target == last)
+            return watched;
     }
-    return true;
 }
 
 // embedder: install (or with filter NULL remove) the ARM translation filter and
@@ -3455,6 +3603,27 @@ uc_err uc_embedder_request_restart(uc_engine *uc)
 {
     uc->embedder_exit_counters[UC_EXIT_RESTART_REQUEST]++;
     uc->embedder_restart_request = true;
+    return UC_ERR_OK;
+}
+
+// embedder: install (or with callback NULL remove) the notification a guest
+// store raises when it covers bytes a translation was made from. It runs just
+// before that translation is retired, so the embedder can refresh its own copy
+// of the code. A store on the same page that covers no translated byte never
+// reports. Translations are not otherwise affected.
+UNICORN_EXPORT
+uc_err uc_embedder_set_code_store(uc_engine *uc,
+                                  void (*callback)(void *user, uint64_t address,
+                                                   int size),
+                                  void *user)
+{
+    UC_INIT(uc);
+    uc->embedder_code_store = callback;
+    uc->embedder_restart_on_code_store = callback != NULL;
+    if (callback) {
+        uc->embedder_code_store_user = user;
+    }
+    restore_jit_state(uc);
     return UC_ERR_OK;
 }
 
@@ -3565,12 +3734,15 @@ done:
 //          instruction-opportunity histograms.
 // 1 << 29: opt-in translation repeat details split generations and observed
 //          invalidation causes.
+// 1 << 30: Thumb accounting appends a 256-bit proven-page bitmap covering
+//          0x0000_0000..0x0010_0000 (256 x 4 KiB pages); addresses >= 0x100000
+//          continue to check thumb_page.
 UNICORN_EXPORT
 uint32_t uc_embedder_features(void)
 {
     return 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 |
            4096 | 1u << 20 | 1u << 21 | 1u << 22 | 1u << 23 | 1u << 24 |
-           1u << 25 | 1u << 26 | 1u << 27 | 1u << 28 | 1u << 29;
+           1u << 25 | 1u << 26 | 1u << 27 | 1u << 28 | 1u << 29 | 1u << 30;
 }
 
 UNICORN_EXPORT
@@ -3672,6 +3844,23 @@ uc_err uc_embedder_set_entry_exits(uc_engine *uc, bool enabled)
     return UC_ERR_OK;
 }
 
+// Compile AArch64 block guards for coarse accounting modes only.
+UNICORN_EXPORT
+uc_err uc_embedder_set_a64_coarse_guard(uc_engine *uc, bool enabled)
+{
+    if (uc->arch != UC_ARCH_ARM64 || uc->nested_level != 0) {
+        return UC_ERR_ARG;
+    }
+    UC_INIT(uc);
+    if (uc->embedder_a64_coarse_guard != enabled) {
+        uc->embedder_a64_coarse_guard = enabled;
+        uc->cpu->cflags_next_tb = -1;
+        uc->tb_flush(uc);
+    }
+    restore_jit_state(uc);
+    return UC_ERR_OK;
+}
+
 // Enable exact translated-block instruction counts. Recompile cached blocks
 // because the counter update is emitted into their TCG prologues.
 UNICORN_EXPORT
@@ -3752,8 +3941,9 @@ uint64_t uc_embedder_instruction_counter(uc_engine *uc)
 // and writes budget and head directly; ring/mask/enabled/pause_requested are
 // set while no emulation runs. Layout: int64 budget, u64 head, u64 *ring,
 // u64 mask, u64 enabled, u32 *pause_requested, then ThumbBlockAccounting:
-// u64 thumb_page, u64 last_block_start, i64 last_block_remaining_budget,
-// u32 last_block_bytes, u32 last_block_icount.
+// u64 thumb_page, then ThumbBlockRecoveryAccounting: u64 last_block_start,
+// i64 last_block_remaining_budget, u32 last_block_bytes, u32 last_block_icount,
+// u64 thumb_page_bitmap[16].
 UNICORN_EXPORT
 void *uc_embedder_accounting(uc_engine *uc)
 {
@@ -3870,4 +4060,16 @@ const uint64_t *uc_embedder_translation_repeat_counters(uc_engine *uc,
                                                          size_t *count)
 {
     return uc_translation_timing_repeat_counters(uc, count);
+}
+
+// Opt-in translation generation diagnostics. See uc_embedder_features bit 29.
+// The fixed array is (count, elapsed_ns) pairs by why tb_gen_code ran: a key
+// never translated, a key invalidated earlier, a key lost to a global flush, a
+// block made with CF_LAST_IO for an IO recompile or a device access, and every
+// other fresh key (a different cflags variant of a cached block).
+UNICORN_EXPORT
+const uint64_t *uc_embedder_translation_generation_counters(uc_engine *uc,
+                                                             size_t *count)
+{
+    return uc_translation_timing_generation_counters(uc, count);
 }

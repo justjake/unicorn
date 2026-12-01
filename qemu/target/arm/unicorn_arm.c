@@ -15,6 +15,33 @@
 
 ARMCPU *cpu_arm_init(struct uc_struct *uc);
 
+static bool valid_tcm_size(uint32_t size)
+{
+    return !size || (size >= 4096 && size <= 8 * 1024 * 1024 &&
+                     !(size & (size - 1)));
+}
+
+uc_err arm_tcm_configure(struct uc_struct *uc, uint32_t ib, uint64_t ip,
+                         uint32_t db, uint64_t dp)
+{
+    ARMCPU *cpu = ARM_CPU(uc->cpu);
+    if (!cpu->arm9_tcm || cpu->arm9_tcm_configured ||
+        !valid_tcm_size(ib) || !valid_tcm_size(db) ||
+        (ip & 4095) || (dp & 4095) ||
+        ip > UINT64_MAX - ib || dp > UINT64_MAX - db ||
+        (ib && db && ip < dp + db && dp < ip + ib)) {
+        return UC_ERR_ARG;
+    }
+    cpu->arm9_tcm_configured = true;
+    cpu->env.cp15.arm9_itcm_region = ib ? (ctz32(ib) - 9) << 1 : 0;
+    cpu->env.cp15.arm9_dtcm_region = db ? (ctz32(db) - 9) << 1 : 0;
+    cpu->arm9_itcm_bytes = ib;
+    cpu->arm9_dtcm_bytes = db;
+    cpu->arm9_itcm_base = ip;
+    cpu->arm9_dtcm_base = dp;
+    return UC_ERR_OK;
+}
+
 static void arm_set_pc(struct uc_struct *uc, uint64_t address)
 {
     ((CPUARMState *)uc->cpu->env_ptr)->pc = address;

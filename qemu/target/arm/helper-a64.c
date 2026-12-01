@@ -539,6 +539,30 @@ uint64_t HELPER(crc32c_64)(uint64_t acc, uint64_t val, uint32_t bytes)
     return crc32c(acc, buf, bytes) ^ 0xffffffff;
 }
 
+uint32_t HELPER(embedder_exclusive)(CPUARMState *env, uint64_t address,
+                                   uint32_t size, uint32_t operation)
+{
+    uc_engine *uc = env->uc;
+    uint64_t physical = 0;
+    bool allowed = true;
+
+    if (operation == UC_EMBEDDER_EXCLUSIVE_CHECK &&
+        address != env->exclusive_addr) {
+        return false;
+    }
+    if (operation != UC_EMBEDDER_EXCLUSIVE_CLEAR &&
+        !uc->virtual_to_physical(uc, address,
+                                operation == UC_EMBEDDER_EXCLUSIVE_LOAD
+                                ? UC_PROT_READ : UC_PROT_WRITE, &physical)) {
+        // The native instruction handles its own faults.
+        operation = UC_EMBEDDER_EXCLUSIVE_CLEAR;
+        size = 0;
+    }
+    JIT_CALLBACK_GUARD(allowed = uc->embedder_a64_exclusive(
+        uc->embedder_a64_exclusive_user, physical, size, operation));
+    return allowed;
+}
+
 uint64_t HELPER(paired_cmpxchg64_le)(CPUARMState *env, uint64_t addr,
                                      uint64_t new_lo, uint64_t new_hi)
 {
@@ -946,6 +970,9 @@ void HELPER(exception_return)(CPUARMState *env, uint64_t new_pc)
 
     aarch64_save_sp(env, cur_el);
 
+    if (env->uc->embedder_a64_exclusive) {
+        HELPER(embedder_exclusive)(env, 0, 0, UC_EMBEDDER_EXCLUSIVE_CLEAR);
+    }
     arm_clear_exclusive(env);
 
     /* We must squash the PSTATE.SS bit to zero unless both of the

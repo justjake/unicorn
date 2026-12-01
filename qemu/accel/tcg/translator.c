@@ -42,6 +42,7 @@ void translator_loop_temp_check(DisasContextBase *db)
  */
 struct EmbedderBlockGuard {
     TCGOp *fast;
+    TCGOp *allow_private;
     TCGOp *slow_reason;
     TCGOp *classifier_sample_pc;
     TCGOp *classifier_sample_word;
@@ -49,6 +50,7 @@ struct EmbedderBlockGuard {
     TCGOp *classifier_histogram_icount;
     TCGOp *count_low;
     TCGOp *count_high;
+    TCGOp *native_debit;
     TCGOp *size;
     TCGOp *packed;
     TCGOp *record_bytes;
@@ -236,7 +238,9 @@ static void gen_embedder_block_guard(TCGContext *tcg_ctx,
 {
     TCGLabel *helper = gen_new_label(tcg_ctx);
     TCGLabel *body = gen_new_label(tcg_ctx);
-    TCGLabel *pause_checked = gen_new_label(tcg_ctx);
+    bool coarse_a64 = uc->embedder_a64_coarse_guard;
+    bool fixed_pause = coarse_a64 && uc->embedder_acct.pause_requested;
+    TCGLabel *pause_checked = fixed_pause ? NULL : gen_new_label(tcg_ctx);
     TCGLabel *slow = uc->embedder_guard_diagnostics ? gen_new_label(tcg_ctx) : helper;
     TCGLabel *pause = uc->embedder_guard_diagnostics ? gen_new_label(tcg_ctx) : helper;
     TCGLabel *disarmed = uc->embedder_guard_diagnostics ? gen_new_label(tcg_ctx) : helper;
@@ -257,16 +261,40 @@ static void gen_embedder_block_guard(TCGContext *tcg_ctx,
     tcg_temp_free_ptr(tcg_ctx, ucp);
     tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_NE, stop, 0, body);
 
-    TCGv_ptr pause_requested = tcg_temp_local_new_ptr(tcg_ctx);
-    ucp = tcg_const_ptr(tcg_ctx, uc);
-    tcg_gen_ld_ptr(tcg_ctx, pause_requested, ucp,
-                   offsetof(struct uc_struct, embedder_acct.pause_requested));
-    tcg_temp_free_ptr(tcg_ctx, ucp);
-    tcg_gen_brcondi_ptr(tcg_ctx, TCG_COND_EQ, pause_requested, 0, pause_checked);
+    TCGv_ptr pause_requested;
+    if (fixed_pause) {
+        // The window worker keeps this handle for the lifetime of the engine.
+        pause_requested = tcg_const_ptr(tcg_ctx, uc->embedder_acct.pause_requested);
+    } else {
+        pause_requested = tcg_temp_local_new_ptr(tcg_ctx);
+        ucp = tcg_const_ptr(tcg_ctx, uc);
+        tcg_gen_ld_ptr(tcg_ctx, pause_requested, ucp,
+                       offsetof(struct uc_struct, embedder_acct.pause_requested));
+        tcg_temp_free_ptr(tcg_ctx, ucp);
+        tcg_gen_brcondi_ptr(tcg_ctx, TCG_COND_EQ, pause_requested, 0, pause_checked);
+    }
     TCGv_i32 paused = tcg_temp_new_i32(tcg_ctx);
     tcg_gen_ld_i32(tcg_ctx, paused, pause_requested, 0);
+    if (fixed_pause) {
+        tcg_temp_free_ptr(tcg_ctx, pause_requested);
+    }
     tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_NE, paused, 0, pause);
-    gen_set_label(tcg_ctx, pause_checked);
+    if (pause_checked) {
+        gen_set_label(tcg_ctx, pause_checked);
+    }
+
+#ifdef TCG_TARGET_HAS_embedder_debit
+    if (coarse_a64 && !uc->embedder_tb_thumb && !uc->embedder_guard_diagnostics) {
+        ucp = tcg_const_ptr(tcg_ctx, uc);
+        guard->native_debit = tcg_emit_op(tcg_ctx, INDEX_op_embedder_debit);
+        guard->native_debit->args[0] = tcgv_ptr_arg(tcg_ctx, ucp);
+        guard->native_debit->args[1] = label_arg(helper);
+        helper->refs++;
+        tcg_temp_free_ptr(tcg_ctx, ucp);
+        tcg_gen_br(tcg_ctx, body);
+        goto emit_helper;
+    }
+#endif
 
     // Coarse (2) and exact (1) accounting are translated inline; exact
     // accounting also writes its ring entry. Anything else enters the helper.
@@ -281,23 +309,57 @@ static void gen_embedder_block_guard(TCGContext *tcg_ctx,
         guard->thumb_mode = uc->embedder_acct.enabled == 4 ? 4 : 3;
         tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_NE, enabled,
                             guard->thumb_mode, disarmed);
-        TCGv_i64 thumb_page = tcg_temp_new_i64(tcg_ctx);
-        ucp = tcg_const_ptr(tcg_ctx, uc);
-        tcg_gen_ld_i64(tcg_ctx, thumb_page, ucp,
-                       offsetof(struct uc_struct, embedder_acct.thumb_page));
-        tcg_temp_free_ptr(tcg_ctx, ucp);
-        tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_NE, thumb_page,
-                            (int64_t)(pc & ~UINT64_C(0xfff)), page_mismatch);
-        tcg_temp_free_i64(tcg_ctx, thumb_page);
+        uint64_t page_idx = (uint64_t)pc >> 10;
+        if (page_idx < 1024) {
+            unsigned word_idx = (unsigned)(page_idx >> 6);
+            uint64_t bit_mask = UINT64_C(1) << (page_idx & 63);
+            TCGv_i64 word = tcg_temp_new_i64(tcg_ctx);
+            ucp = tcg_const_ptr(tcg_ctx, uc);
+            tcg_gen_ld_i64(tcg_ctx, word, ucp,
+                           offsetof(struct uc_struct,
+                                    embedder_acct.thumb_page_bitmap) +
+                               word_idx * sizeof(uint64_t));
+            tcg_temp_free_ptr(tcg_ctx, ucp);
+            tcg_gen_andi_i64(tcg_ctx, word, word, (int64_t)bit_mask);
+            tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_EQ, word, 0, page_mismatch);
+            tcg_temp_free_i64(tcg_ctx, word);
+        } else {
+            TCGv_i64 thumb_page = tcg_temp_new_i64(tcg_ctx);
+            ucp = tcg_const_ptr(tcg_ctx, uc);
+            tcg_gen_ld_i64(tcg_ctx, thumb_page, ucp,
+                           offsetof(struct uc_struct, embedder_acct.thumb_page));
+            tcg_temp_free_ptr(tcg_ctx, ucp);
+            tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_NE, thumb_page,
+                                (int64_t)(pc & ~UINT64_C(0x3ff)), page_mismatch);
+            tcg_temp_free_i64(tcg_ctx, thumb_page);
+        }
     } else {
+        TCGLabel *check_budget = gen_new_label(tcg_ctx);
+        if (uc->arch == UC_ARCH_ARM64) {
+            TCGLabel *check_mode = gen_new_label(tcg_ctx);
+            TCGv_i32 private_block = tcg_const_i32(tcg_ctx, 0);
+            guard->allow_private = tcg_last_op(tcg_ctx);
+            tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, private_block, 0,
+                              check_mode);
+            /* Mode 5 is a coarse budget for locally executing A64 blocks. */
+            tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_EQ, enabled, 5, check_budget);
+            gen_set_label(tcg_ctx, check_mode);
+            tcg_temp_free_i32(tcg_ctx, private_block);
+        }
 #if TCG_TARGET_REG_BITS == 64
-        TCGv_i64 mode = tcg_temp_new_i64(tcg_ctx);
-        tcg_gen_subi_i64(tcg_ctx, mode, enabled, 1);
-        tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_GTU, mode, 1, disarmed);
-        tcg_temp_free_i64(tcg_ctx, mode);
+        if (coarse_a64 || (uint64_t)pc > UINT32_MAX) {
+            // Exact accounting packs a 32-bit address into each ring entry.
+            tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_NE, enabled, 2, disarmed);
+        } else {
+            TCGv_i64 mode = tcg_temp_new_i64(tcg_ctx);
+            tcg_gen_subi_i64(tcg_ctx, mode, enabled, 1);
+            tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_GTU, mode, 1, disarmed);
+            tcg_temp_free_i64(tcg_ctx, mode);
+        }
 #else
         tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_NE, enabled, 2, disarmed);
 #endif
+        gen_set_label(tcg_ctx, check_budget);
     }
 
     guard->count_value = tcg_temp_new_i64(tcg_ctx);
@@ -345,34 +407,36 @@ static void gen_embedder_block_guard(TCGContext *tcg_ctx,
         tcg_temp_free_ptr(tcg_ctx, ucp);
     }
 #if TCG_TARGET_REG_BITS == 64
-    tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_NE, enabled, 1, body);
-    ucp = tcg_const_ptr(tcg_ctx, uc);
-    // Exact accounting: ring[head++ & mask] = start << 32 | count.
-    TCGv_i64 head = tcg_temp_new_i64(tcg_ctx);
-    TCGv_i64 mask = tcg_temp_new_i64(tcg_ctx);
-    TCGv_i64 index = tcg_temp_new_i64(tcg_ctx);
-    TCGv_ptr ring = tcg_temp_new_ptr(tcg_ctx);
-    TCGv_i64 packed = tcg_temp_new_i64(tcg_ctx);
-    tcg_gen_ld_i64(tcg_ctx, head, ucp, offsetof(struct uc_struct, embedder_acct.head));
-    tcg_gen_ld_i64(tcg_ctx, mask, ucp, offsetof(struct uc_struct, embedder_acct.mask));
-    tcg_gen_ld_ptr(tcg_ctx, ring, ucp, offsetof(struct uc_struct, embedder_acct.ring));
-    tcg_gen_and_i64(tcg_ctx, index, head, mask);
-    tcg_gen_shli_i64(tcg_ctx, index, index, 3);
-    TCGv_ptr slot = tcg_temp_new_ptr(tcg_ctx);
-    tcg_gen_trunc_i64_ptr(tcg_ctx, slot, index);
-    tcg_gen_add_ptr(tcg_ctx, slot, slot, ring);
-    tcg_gen_movi_i64(tcg_ctx, packed, 0);
-    guard->packed = tcg_last_op(tcg_ctx);
-    tcg_gen_st_i64(tcg_ctx, packed, slot, 0);
-    tcg_gen_addi_i64(tcg_ctx, head, head, 1);
-    tcg_gen_st_i64(tcg_ctx, head, ucp, offsetof(struct uc_struct, embedder_acct.head));
-    tcg_temp_free_ptr(tcg_ctx, slot);
-    tcg_temp_free_i64(tcg_ctx, packed);
-    tcg_temp_free_ptr(tcg_ctx, ring);
-    tcg_temp_free_i64(tcg_ctx, index);
-    tcg_temp_free_i64(tcg_ctx, mask);
-    tcg_temp_free_i64(tcg_ctx, head);
-    tcg_temp_free_ptr(tcg_ctx, ucp);
+    if (!coarse_a64) {
+        tcg_gen_brcondi_i64(tcg_ctx, TCG_COND_NE, enabled, 1, body);
+        ucp = tcg_const_ptr(tcg_ctx, uc);
+        // Exact accounting: ring[head++ & mask] = start << 32 | count.
+        TCGv_i64 head = tcg_temp_new_i64(tcg_ctx);
+        TCGv_i64 mask = tcg_temp_new_i64(tcg_ctx);
+        TCGv_i64 index = tcg_temp_new_i64(tcg_ctx);
+        TCGv_ptr ring = tcg_temp_new_ptr(tcg_ctx);
+        TCGv_i64 packed = tcg_temp_new_i64(tcg_ctx);
+        tcg_gen_ld_i64(tcg_ctx, head, ucp, offsetof(struct uc_struct, embedder_acct.head));
+        tcg_gen_ld_i64(tcg_ctx, mask, ucp, offsetof(struct uc_struct, embedder_acct.mask));
+        tcg_gen_ld_ptr(tcg_ctx, ring, ucp, offsetof(struct uc_struct, embedder_acct.ring));
+        tcg_gen_and_i64(tcg_ctx, index, head, mask);
+        tcg_gen_shli_i64(tcg_ctx, index, index, 3);
+        TCGv_ptr slot = tcg_temp_new_ptr(tcg_ctx);
+        tcg_gen_trunc_i64_ptr(tcg_ctx, slot, index);
+        tcg_gen_add_ptr(tcg_ctx, slot, slot, ring);
+        tcg_gen_movi_i64(tcg_ctx, packed, 0);
+        guard->packed = tcg_last_op(tcg_ctx);
+        tcg_gen_st_i64(tcg_ctx, packed, slot, 0);
+        tcg_gen_addi_i64(tcg_ctx, head, head, 1);
+        tcg_gen_st_i64(tcg_ctx, head, ucp, offsetof(struct uc_struct, embedder_acct.head));
+        tcg_temp_free_ptr(tcg_ctx, slot);
+        tcg_temp_free_i64(tcg_ctx, packed);
+        tcg_temp_free_ptr(tcg_ctx, ring);
+        tcg_temp_free_i64(tcg_ctx, index);
+        tcg_temp_free_i64(tcg_ctx, mask);
+        tcg_temp_free_i64(tcg_ctx, head);
+        tcg_temp_free_ptr(tcg_ctx, ucp);
+    }
 #endif
     tcg_gen_br(tcg_ctx, body);
 
@@ -415,6 +479,9 @@ static void gen_embedder_block_guard(TCGContext *tcg_ctx,
         tcg_temp_free_i32(tcg_ctx, reason);
     }
 
+#ifdef TCG_TARGET_HAS_embedder_debit
+emit_helper:
+#endif
     gen_set_label(tcg_ctx, helper);
     before_helper = tcg_last_op(tcg_ctx);
     gen_uc_tracecode(tcg_ctx, 0xf8f8f8f8, UC_HOOK_BLOCK_IDX, (void *)uc, pc);
@@ -531,6 +598,7 @@ void translator_loop(const TranslatorOps *ops, DisasContextBase *db,
     db->num_insns = 0;
     db->max_insns = max_insns;
     db->singlestep_enabled = cpu->singlestep_enabled;
+    db->embedder_private_block = false;
 
     ops->init_disas_context(db, cpu);
     tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */
@@ -738,28 +806,44 @@ _end_loop:
         if (uc->embedder_insn_filter && !uc->embedder_tb_thumb && !uc->embedder_tb_slow) {
             tcg_op->args[1] |= 0x40000000u;
         }
+        bool private_block = db->embedder_private_block &&
+            !uc->embedder_tb_slow && !(uc->count_hook && uc->count_hook_is_block);
+        if (private_block) {
+            tcg_op->args[1] |= 0x20000000u;
+        }
         if (embedder_guard.active) {
             uint64_t block_end = (uint64_t)db->pc_first + db->tb->size;
             bool thumb_page = db->tb->size != 0 &&
-                (db->pc_first & ~UINT64_C(0xfff)) ==
-                    ((block_end - 1) & ~UINT64_C(0xfff));
+                (db->pc_first & ~UINT64_C(0x3ff)) ==
+                    ((block_end - 1) & ~UINT64_C(0x3ff));
             bool thumb_mode = embedder_guard.thumb_mode ==
                                   uc->embedder_acct.enabled &&
                               (embedder_guard.thumb_mode == 3 ||
                                embedder_guard.thumb_mode == 4);
             bool fast = !uc->embedder_tb_slow &&
                         (!uc->embedder_tb_thumb || !db->singlestep_enabled) &&
-                        block_end <= (UINT64_C(1) << 32) &&
+                        (block_end <= (UINT64_C(1) << 32) ||
+                         (!uc->embedder_tb_thumb &&
+                          (uint64_t)db->pc_first > UINT32_MAX)) &&
                         (!uc->embedder_tb_thumb ||
                          (thumb_mode && thumb_page));
             tcg_set_insn_param(embedder_guard.fast, 1, fast ? 1 : 0);
+            if (embedder_guard.native_debit) {
+                embedder_guard.native_debit->args[2] = db->tb->icount;
+                embedder_guard.native_debit->args[3] = private_block;
+                return;
+            }
+            if (embedder_guard.allow_private) {
+                tcg_set_insn_param(embedder_guard.allow_private, 1,
+                                   private_block ? 1 : 0);
+            }
             if (uc->embedder_guard_diagnostics && !fast) {
                 uint32_t reason = UC_EMBEDDER_TB_SLOW_OTHER;
                 if (uc->embedder_tb_slow_reason ==
                     UC_EMBEDDER_TB_SLOW_CLASSIFIER) {
                     reason = UC_EMBEDDER_TB_SLOW_CLASSIFIER;
                 } else if (uc->embedder_tb_thumb && !thumb_page) {
-                    reason = 3; // translated bytes cross the enabled 4 KiB page
+                    reason = 3; // translated bytes cross the enabled 1 KiB page
                 }
                 tcg_set_insn_param(embedder_guard.slow_reason, 1, reason);
                 if (reason == UC_EMBEDDER_TB_SLOW_CLASSIFIER) {

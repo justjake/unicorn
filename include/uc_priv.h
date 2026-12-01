@@ -500,6 +500,12 @@ struct uc_struct {
     bool init_tcg;       // already initialized local TCGv variables?
     bool stop_request;   // request to immediately stop emulation - for
                          // uc_emu_stop()
+    // embedder: a stop request that outlives the run it was raised in. The
+    // owner may raise it before, or concurrently with, the next uc_emu_start;
+    // that call consumes it atomically and returns before executing. Reading
+    // it from another thread is why it is atomic rather than part of
+    // stop_request.
+    uint32_t pending_stop;
     bool quit_request;   // request to quit the current TB, but continue to
                          // emulate - for uc_mem_protect()
     bool emulation_done; // emulation is done by uc_emu_start()
@@ -558,11 +564,13 @@ struct uc_struct {
     bool thread_executable_entry;
     bool current_executable;
     bool skip_sync_pc_on_exit;
+    bool embedder_a64_replacement_retired;
     // embedder: do not restore the guest PC before UC_HOOK_MEM_WRITE callbacks
     bool embedder_write_hook_no_pc_sync;
     bool embedder_preserve_tlb;
     // embedder: memory hooks take the slow path only on pages a hook range covers
     bool embedder_page_hooks;
+    bool embedder_watch_all_stores;
     /* Optional host-range observation, one bit per embedder-selected page.
        Set on TLB fill; never changes guest permissions or execution. */
     size_t embedder_observer_count;
@@ -572,6 +580,7 @@ struct uc_struct {
     // uc_embedder_watch, which declares that the embedder watches every page it
     // sees translated (page-hooks mode then limits code-write detection to them).
     uint8_t *embedder_watch;
+    GHashTable *embedder_high_watches; // sparse 1 KiB pages above 4 GiB
     // embedder: translation filter (ARM state). Returns 0 for no code hook, 1 for
     // the hook, 2 for the hook and the end of the translated block after the
     // instruction, 3 for the hook in place of the instruction: the hook performs
@@ -586,6 +595,22 @@ struct uc_struct {
     // the instructions before it in its block have executed, it has not.
     void (*embedder_restart)(void *user, uint64_t pc);
     void *embedder_filter_user;
+    // embedder: a guest store covered bytes a translation was made from, before
+    // that translation is retired. Called with the physical first byte and the
+    // store's width. A store on the same page that covers no translated byte
+    // never reports, so a code watch reacts only to stores that changed code.
+    void (*embedder_code_store)(void *user, uint64_t address, int size);
+    void *embedder_code_store_user;
+    uc_embedder_exclusive_t embedder_a64_exclusive;
+    void *embedder_a64_exclusive_user;
+    uc_embedder_code_span_t embedder_backing_watched;
+    uc_embedder_code_span_t embedder_backing_translated;
+    uc_embedder_backing_store_t embedder_backing_store;
+    void *embedder_code_tracking_user;
+    // embedder: a store covering translated bytes restarts as its own block, so
+    // the instructions after it in its block, translated from the old bytes,
+    // do not run.
+    bool embedder_restart_on_code_store;
     int embedder_insn_decision;   // filter result for the instruction being translated
     GHashTable *embedder_io_pcs;  // guest PCs of instructions ending their block
     GHashTable *embedder_watched_store_pcs; // learned Thumb mode-4 store boundaries
@@ -604,6 +629,7 @@ struct uc_struct {
     // handles retries and exits that restore PC) but calls it only when a
     // request or retry is pending, and omits the per-access helpers.
     bool embedder_entry_exits;
+    bool embedder_a64_coarse_guard;
     bool embedder_instruction_counter;
     bool embedder_guard_diagnostics;
     // Why a translated block was made slow: classifier refusal or another
@@ -618,7 +644,8 @@ struct uc_struct {
     // enters this helper when the budget runs out or a pause arrives. With
     // enabled == 1 the helper also pushes (start << 32 | count) to the ring;
     // with enabled == 2 the ring is not written. Thumb modes 3 and 4 use the
-    // enabled page in thumb_page; mode 4 also records each admitted block.
+    // enabled page in thumb_page (or the 1024-bit low-1 MiB bitmap in
+    // thumb_page_bitmap); mode 4 also records each admitted block.
     struct {
         int64_t budget;
         uint64_t head;
@@ -626,8 +653,8 @@ struct uc_struct {
         uint64_t mask;
         uint64_t enabled;
         const uint32_t *pause_requested;
-        // Thumb coarse accounting is restricted to this enabled 4 KiB page.
-        // Appended so the existing field offsets remain stable.
+        // Thumb coarse accounting is restricted to this enabled 1 KiB page
+        // for addresses >= 0x100000. Appended so existing offsets stay stable.
         uint64_t thumb_page;
         // Mode 4 records each admitted Thumb block before entering guest code.
         // last_block_bytes == 0 means no record is available.
@@ -635,6 +662,10 @@ struct uc_struct {
         int64_t last_block_remaining_budget;
         uint32_t last_block_bytes;
         uint32_t last_block_icount;
+        // 1024-bit proven-page bitmap covering 0x0000_0000..0x0010_0000
+        // (1024 x 1 KiB pages = 1 MiB). Bit `page = pc >> 10` lives at
+        // thumb_page_bitmap[page >> 6] & (1ULL << (page & 63)).
+        uint64_t thumb_page_bitmap[16];
     } embedder_acct;
     // Observational host counters, never serialized in a CPU context. Entries
     // 0..6 are actual jumps by call site; 7..9 are request origins; 10..11
@@ -651,6 +682,9 @@ struct uc_struct {
        valid while embedder_hook_gen is unchanged. Bumped on every hook list
        change. */
     uint64_t embedder_hook_gen;
+    /* Bumped only when a hook joins or leaves the hook lists, not when a
+       hook's watched state or the page watches change. */
+    uint64_t embedder_hook_list_gen;
 #define UC_EMBEDDER_PAGE_CACHE 512 /* entries, a power of two */
     struct embedder_hook_page {
         uint64_t page;
@@ -667,8 +701,8 @@ struct uc_struct {
         int flags;
     } embedder_flags_pages[UC_EMBEDDER_PAGE_CACHE];
     /* The live data-access hooks flattened per list (0 read and read-after, 1
-       write), rebuilt when embedder_hook_gen changes: a page-flag miss scans
-       these instead of walking the hook lists. */
+       write), rebuilt when embedder_hook_gen changes: a page-flag miss on a
+       list of more than 64 hooks scans these instead of walking the list. */
     struct embedder_flat_hooks {
         uint64_t gen;
         size_t n, capacity;
@@ -677,6 +711,24 @@ struct uc_struct {
             bool watched;
         } *h;
     } embedder_flat[2];
+    /* The live data-access hooks of each list (0 read and read-after, 1
+       write) as bit positions, valid while embedder_hook_list_gen is
+       unchanged, with the bits of the watched ones. Only the first 64 hooks
+       are kept; with more, page-flag misses scan embedder_flat instead.
+       uc_embedder_set_hook_watched updates `watched` in place. */
+    struct embedder_hook_bits {
+        uint64_t list_gen;
+        size_t n;
+        uint64_t watched;
+        struct hook *h[64];
+    } embedder_bits[2];
+    /* The hooks of embedder_bits[which] whose range wraps or meets a 4 KiB
+       physical page, valid while embedder_hook_list_gen is unchanged. */
+    struct embedder_mask_page {
+        uint64_t page;
+        uint64_t list_gen;
+        uint64_t mask;
+    } embedder_mask_pages[2][UC_EMBEDDER_PAGE_CACHE];
     // embedder: block chains (uc_embedder_set_block_chains). While enabled,
     // every translated block that calls block hooks owns a cell. A block hook
     // may admit the block it was called for (uc_embedder_admit_block). An
@@ -697,6 +749,17 @@ struct uc_struct {
     uint32_t embedder_chain_used;
     struct UcTranslationTiming *embedder_translation_timing;
 };
+
+#define EMBEDDER_WATCH_LOW_PAGES (UINT64_C(1) << 22)
+
+static inline bool embedder_page_watched(struct uc_struct *uc, uint64_t page)
+{
+    if (page < EMBEDDER_WATCH_LOW_PAGES)
+        return uc->embedder_watch &&
+               (uc->embedder_watch[page >> 3] & (1u << (page & 7)));
+    return uc->embedder_high_watches &&
+           g_hash_table_lookup(uc->embedder_high_watches, &page);
+}
 
 // Metadata stub for the variable-size cpu context used with uc_context_*()
 struct uc_context {

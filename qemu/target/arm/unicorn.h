@@ -14,6 +14,10 @@ uc_err reg_write_arm(void *env, int mode, unsigned int regid, const void *value,
 uc_err reg_write_aarch64(void *env, int mode, unsigned int regid,
                          const void *value, size_t *size, int *setpc);
 
+uc_err arm_tcm_configure(struct uc_struct *uc, uint32_t itcm_bytes,
+                         uint64_t itcm_pa, uint32_t dtcm_bytes,
+                         uint64_t dtcm_pa);
+
 void uc_init_arm(struct uc_struct *uc);
 void uc_init_aarch64(struct uc_struct *uc);
 #endif
