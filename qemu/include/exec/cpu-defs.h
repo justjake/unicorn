@@ -141,6 +141,7 @@ typedef struct CPUIOTLBEntry {
      */
     hwaddr addr;
     MemTxAttrs attrs;
+    bool embedder_code; /* Keep TLB_NOTDIRTY armed for this backing. */
 } CPUIOTLBEntry;
 
 /*

@@ -252,7 +252,7 @@ void glue(address_space_stl_notdirty, SUFFIX)(struct uc_struct *uc, ARG1_DECL,
     } else {
         ptr = qemu_map_ram_ptr(mr->uc, mr->ram_block, addr1);
         stl_p(ptr, val);
-
+        embedder_report_physical_store(mr, addr1, 4);
         r = MEMTX_OK;
     }
     if (result) {
@@ -291,7 +291,7 @@ static inline void glue(address_space_stl_internal, SUFFIX)(struct uc_struct *uc
             stl_p(ptr, val);
             break;
         }
-        invalidate_and_set_dirty(mr, addr1, 4);
+        embedder_report_physical_store(mr, addr1, 4);
         r = MEMTX_OK;
     }
     if (result) {
@@ -338,7 +338,7 @@ void glue(address_space_stb, SUFFIX)(struct uc_struct *uc, ARG1_DECL,
         /* RAM case */
         ptr = qemu_map_ram_ptr(mr->uc, mr->ram_block, addr1);
         stb_p(ptr, val);
-        invalidate_and_set_dirty(mr, addr1, 1);
+        embedder_report_physical_store(mr, addr1, 1);
         r = MEMTX_OK;
     }
     if (result) {
@@ -377,7 +377,7 @@ static inline void glue(address_space_stw_internal, SUFFIX)(struct uc_struct *uc
             stw_p(ptr, val);
             break;
         }
-        invalidate_and_set_dirty(mr, addr1, 2);
+        embedder_report_physical_store(mr, addr1, 2);
         r = MEMTX_OK;
     }
     if (result) {
@@ -436,7 +436,7 @@ static void glue(address_space_stq_internal, SUFFIX)(struct uc_struct *uc, ARG1_
             stq_p(ptr, val);
             break;
         }
-        invalidate_and_set_dirty(mr, addr1, 8);
+        embedder_report_physical_store(mr, addr1, 8);
         r = MEMTX_OK;
     }
     if (result) {

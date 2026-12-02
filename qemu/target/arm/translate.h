@@ -7,6 +7,8 @@
 struct uc_struct;
 
 /* internal defines */
+#define A64_LOCAL_LOOP_LIMIT 16
+
 typedef struct DisasContext {
     DisasContextBase base;
     const ARMISARegisters *isar;
@@ -15,6 +17,10 @@ typedef struct DisasContext {
     target_ulong pc_curr;
     target_ulong page_start;
     uint32_t insn;
+    unsigned local_loop_length;
+    uint32_t local_loop_words[A64_LOCAL_LOOP_LIMIT];
+    TCGLabel *local_loop_labels[A64_LOCAL_LOOP_LIMIT];
+    TCGv_i64 local_loop_repetitions;
     /* Nonzero if this instruction has been conditionally skipped.  */
     int condjmp;
     /* The label that will be jumped to when the instruction is skipped.  */

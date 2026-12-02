@@ -166,28 +166,29 @@ void *HELPER(lookup_tb_ptr)(CPUArchState *env)
     }
     cf_mask = (curr_cflags(cpu) & ~CF_CLUSTER_MASK) |
               ((uint32_t)cpu->cluster_index << CF_CLUSTER_SHIFT);
-    slot = (unsigned)((pc >> 2) & (UC_EMBEDDER_TARGET_CACHE_SIZE - 1));
-    if (likely(cpu->embedder_target_cache[slot].valid &&
-               cpu->embedder_target_cache[slot].epoch == epoch &&
-               cpu->embedder_target_cache[slot].pc == pc &&
-               cpu->embedder_target_cache[slot].cs_base == cs_base &&
-               cpu->embedder_target_cache[slot].flags == flags &&
-               cpu->embedder_target_cache[slot].cf_mask == cf_mask)) {
-        return (void *)(uintptr_t)cpu->embedder_target_cache[slot].code;
+    uint64_t flags_cf = ((uint64_t)cf_mask << 32) | (uint64_t)flags;
+    if (likely(cs_base == 0)) {
+        slot = uc_embedder_target_slot(pc);
+        if (likely(cpu->embedder_target_cache[slot].epoch == epoch &&
+                   cpu->embedder_target_cache[slot].pc == pc &&
+                   cpu->embedder_target_cache[slot].flags_cf == flags_cf)) {
+            return (void *)(uintptr_t)cpu->embedder_target_cache[slot].code;
+        }
     }
 
     tb = tb_lookup__state(cpu, pc, cs_base, flags, cf_mask);
     if (tb == NULL) {
-        cpu->embedder_target_cache[slot].valid = 0;
+        if (likely(cs_base == 0)) {
+            cpu->embedder_target_cache[slot].epoch = 0;
+        }
         return uc->tcg_ctx->code_gen_epilogue;
     }
-    cpu->embedder_target_cache[slot].pc = pc;
-    cpu->embedder_target_cache[slot].cs_base = cs_base;
-    cpu->embedder_target_cache[slot].flags = flags;
-    cpu->embedder_target_cache[slot].cf_mask = cf_mask;
-    cpu->embedder_target_cache[slot].code = (uint64_t)(uintptr_t)tb->tc.ptr;
-    cpu->embedder_target_cache[slot].epoch = epoch;
-    cpu->embedder_target_cache[slot].valid = 1;
+    if (likely(cs_base == 0)) {
+        cpu->embedder_target_cache[slot].pc = pc;
+        cpu->embedder_target_cache[slot].flags_cf = flags_cf;
+        cpu->embedder_target_cache[slot].code = (uint64_t)(uintptr_t)tb->tc.ptr;
+        cpu->embedder_target_cache[slot].epoch = epoch;
+    }
     return tb->tc.ptr;
 }
 
@@ -198,6 +199,8 @@ void HELPER(exit_atomic)(CPUArchState *env)
 
 void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
     uc_engine *uc = p;
+    bool retired = uc->embedder_a64_replacement_retired;
+    uc->embedder_a64_replacement_retired = false;
 
     // embedder: the block hook asked for this block with fewer instructions. A
     // pending exit wins; the block is then reconsidered when execution resumes.
@@ -228,7 +231,7 @@ void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
         // unwind normally through cpu_tb_exec (including its I/O/JIT cleanup).
         // Return unchained: a code-hook PC write must not be overwritten by
         // synchronize_from_tb, and a retry must not trigger icount refill.
-        if (!uc->skip_sync_pc_on_exit) {
+        if (!uc->skip_sync_pc_on_exit && !retired) {
             cpu_restore_state(uc->cpu, GETPC(), true);
         }
         uc->skip_sync_pc_on_exit = false;
@@ -246,7 +249,7 @@ void HELPER(check_exit_request)(void *p, uint32_t in_delay_slot) {
         }
         uc->cpu->tcg_exit_req = 0;
 
-        if (uc->skip_sync_pc_on_exit) {
+        if (uc->skip_sync_pc_on_exit || retired) {
             uc->embedder_exit_site = UC_EXIT_CHECK_NO_SYNC;
             uc->skip_sync_pc_on_exit = false;
             cpu_loop_exit(uc->cpu);

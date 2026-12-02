@@ -51,7 +51,14 @@ function(bundle_static_library tgt_name bundled_tgt_name library_name)
     OUTPUT_NAME "${library_name}"
     SYMLINK_NAME "${library_name}.o"
   )
-  add_custom_command(TARGET ${bundled_tgt_name} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE_NAME:${bundled_tgt_name}>" "$<TARGET_FILE_DIR:${bundled_tgt_name}>/$<TARGET_PROPERTY:${bundled_tgt_name},SYMLINK_NAME>"
-  )
+  if(WIN32)
+    # Creating symbolic links needs a privilege Windows withholds by default.
+    add_custom_command(TARGET ${bundled_tgt_name} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:${bundled_tgt_name}>" "$<TARGET_FILE_DIR:${bundled_tgt_name}>/$<TARGET_PROPERTY:${bundled_tgt_name},SYMLINK_NAME>"
+    )
+  else()
+    add_custom_command(TARGET ${bundled_tgt_name} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE_NAME:${bundled_tgt_name}>" "$<TARGET_FILE_DIR:${bundled_tgt_name}>/$<TARGET_PROPERTY:${bundled_tgt_name},SYMLINK_NAME>"
+    )
+  endif()
 endfunction()

@@ -635,9 +635,9 @@ static void tcg_out_insn_3201(TCGContext *s, AArch64Insn insn, TCGType ext,
 }
 
 static void tcg_out_insn_3202(TCGContext *s, AArch64Insn insn,
-                              TCGCond c, int imm19)
+                              enum aarch64_cond_code cond, int imm19)
 {
-    tcg_out32(s, insn | tcg_cond_to_aarch64[c] | (imm19 & 0x7ffff) << 5);
+    tcg_out32(s, insn | cond | (imm19 & 0x7ffff) << 5);
 }
 
 static void tcg_out_insn_3206(TCGContext *s, AArch64Insn insn, int imm26)
@@ -1382,19 +1382,9 @@ static inline void tcg_out_goto_label(TCGContext *s, TCGLabel *l)
     }
 }
 
-static void tcg_out_brcond(TCGContext *s, TCGType ext, TCGCond c, TCGArg a,
-                           TCGArg b, bool b_const, TCGLabel *l)
+static intptr_t tcg_cond_branch_offset(TCGContext *s, TCGLabel *l)
 {
     intptr_t offset;
-    bool need_cmp;
-
-    if (b_const && b == 0 && (c == TCG_COND_EQ || c == TCG_COND_NE)) {
-        need_cmp = false;
-    } else {
-        need_cmp = true;
-        tcg_out_cmp(s, ext, a, b, b_const);
-    }
-
     if (!l->has_value) {
         tcg_out_reloc(s, s->code_ptr, R_AARCH64_CONDBR19, l, 0);
         offset = tcg_in32(s) >> 5;
@@ -1402,14 +1392,54 @@ static void tcg_out_brcond(TCGContext *s, TCGType ext, TCGCond c, TCGArg a,
         offset = l->u.value_ptr - s->code_ptr;
         tcg_debug_assert(offset == sextract64(offset, 0, 19));
     }
+    return offset;
+}
 
-    if (need_cmp) {
-        tcg_out_insn(s, 3202, B_C, c, offset);
-    } else if (c == TCG_COND_EQ) {
-        tcg_out_insn(s, 3201, CBZ, ext, a, offset);
+static void tcg_out_brcond(TCGContext *s, TCGType ext, TCGCond c, TCGArg a,
+                           TCGArg b, bool b_const, TCGLabel *l)
+{
+    if (b_const && b == 0 && (c == TCG_COND_EQ || c == TCG_COND_NE)) {
+        intptr_t offset = tcg_cond_branch_offset(s, l);
+        if (c == TCG_COND_EQ) {
+            tcg_out_insn(s, 3201, CBZ, ext, a, offset);
+        } else {
+            tcg_out_insn(s, 3201, CBNZ, ext, a, offset);
+        }
     } else {
-        tcg_out_insn(s, 3201, CBNZ, ext, a, offset);
+        tcg_out_cmp(s, ext, a, b, b_const);
+        intptr_t offset = tcg_cond_branch_offset(s, l);
+        tcg_out_insn(s, 3202, B_C, tcg_cond_to_aarch64[c], offset);
     }
+}
+
+static void tcg_out_embedder_debit(TCGContext *s, TCGReg base, TCGLabel *miss,
+                                  unsigned count, bool local)
+{
+    const size_t enabled = offsetof(struct uc_struct, embedder_acct.enabled);
+    const size_t budget = offsetof(struct uc_struct, embedder_acct.budget);
+    const TCGReg scratch = TCG_REG_TMP;
+    QEMU_BUILD_BUG_ON(offsetof(struct uc_struct, embedder_acct.budget) >= 32768);
+
+    tcg_out_ld(s, TCG_TYPE_I64, scratch, base, enabled);
+    tcg_out_cmp(s, TCG_TYPE_I64, scratch, 2, true);
+    if (local) {
+        // CCMP Xscratch,#5,#4,NE: retain Z for mode 2, or test for mode 5.
+        tcg_out32(s, 0xfa400800u | (5u << 16) | (COND_NE << 12) |
+                         (scratch << 5) | 4u);
+    }
+    intptr_t offset = tcg_cond_branch_offset(s, miss);
+    tcg_out_insn(s, 3202, B_C, COND_NE, offset);
+
+    tcg_out_ld(s, TCG_TYPE_I64, scratch, base, budget);
+    if (count >> 12) {
+        tcg_out_insn(s, 3401, SUBI, TCG_TYPE_I64, scratch, scratch,
+                     count & ~0xfffu);
+    }
+    tcg_out_insn(s, 3401, SUBSI, TCG_TYPE_I64, scratch, scratch, count & 0xfffu);
+    // Match a signed comparison of the resulting budget against zero.
+    offset = tcg_cond_branch_offset(s, miss);
+    tcg_out_insn(s, 3202, B_C, COND_MI, offset);
+    tcg_out_st(s, TCG_TYPE_I64, scratch, base, budget);
 }
 
 static inline void tcg_out_rev64(TCGContext *s, TCGReg rd, TCGReg rn)
@@ -1715,7 +1745,7 @@ static void tcg_out_tlb_read(TCGContext *s, TCGReg addr_reg, MemOp opc,
     *label_ptr = s->code_ptr;
     // Unicorn: fast path if hookmem is not enabled
     if (!tcg_uc_has_hookmem(s))
-        tcg_out_insn(s, 3202, B_C, TCG_COND_NE, 0);
+        tcg_out_insn(s, 3202, B_C, COND_NE, 0);
     else
         tcg_out_insn(s, 3206, B, 0);
 }
@@ -2154,6 +2184,9 @@ static void tcg_out_op(TCGContext *s, TCGOpcode opc,
         /* FALLTHRU */
     case INDEX_op_brcond_i64:
         tcg_out_brcond(s, ext, a2, a0, a1, const_args[1], arg_label(args[3]));
+        break;
+    case INDEX_op_embedder_debit:
+        tcg_out_embedder_debit(s, a0, arg_label(a1), a2, args[3]);
         break;
 
     case INDEX_op_setcond_i32:
@@ -2597,6 +2630,7 @@ static const TCGTargetOpDef *tcg_target_op_def(TCGOpcode op)
 
     switch (op) {
     case INDEX_op_goto_ptr:
+    case INDEX_op_embedder_debit:
         return &r;
 
     case INDEX_op_ld8u_i32:
