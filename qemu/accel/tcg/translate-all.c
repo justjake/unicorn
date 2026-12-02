@@ -65,7 +65,12 @@ static void uc_embedder_perf_map_open(void)
         return;
     }
     if (strcmp(value, "1") == 0) {
+#ifdef _WIN32
+        /* perf maps are a Linux convention; Windows names the file only. */
+        snprintf(path, sizeof(path), "perf-%ld.map", (long)GetCurrentProcessId());
+#else
         snprintf(path, sizeof(path), "/tmp/perf-%ld.map", (long)getpid());
+#endif
     } else {
         snprintf(path, sizeof(path), "%s", value);
     }
