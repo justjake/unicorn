@@ -762,6 +762,29 @@ void tcg_flush_physical_tlb(struct uc_struct *uc, uint64_t address, uint64_t siz
     }
 }
 
+/* A new code watch changes the fast write path, not the guest's virtual to
+ * physical translations. Refill writes on demand while keeping an active
+ * instruction translation whose page table was behind a remapped bus window. */
+void tcg_rearm_write_tlb(struct uc_struct *uc)
+{
+    CPUArchState *env = uc->cpu->env_ptr;
+    for (int m = 0; m < NB_MMU_MODES; m++) {
+        CPUTLBDescFast *fast = &env_tlb(env)->f[m];
+        CPUTLBDesc *slow = &env_tlb(env)->d[m];
+        size_t count = tlb_n_entries(fast);
+        for (size_t i = 0; i < count + CPU_VTLB_SIZE; i++) {
+            CPUTLBEntry *entry = i < count ? &fast->table[i] : &slow->vtable[i - count];
+            if (entry->addr_write == (target_ulong)-1) {
+                continue;
+            }
+            entry->addr_write = (target_ulong)-1;
+            if (i < count && tlb_entry_is_empty(entry)) {
+                tlb_n_used_entries_dec(env, m);
+            }
+        }
+    }
+}
+
 void tlb_reset_dirty_by_vaddr(CPUState *cpu, target_ulong start1, target_ulong length)
 {
     struct uc_struct *uc = cpu->uc;

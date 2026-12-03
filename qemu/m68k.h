@@ -5,6 +5,7 @@
 #define UNICORN_ARCH_POSTFIX _m68k
 #endif
 #define tcg_flush_physical_tlb tcg_flush_physical_tlb_m68k
+#define tcg_rearm_write_tlb tcg_rearm_write_tlb_m68k
 #define uc_invalidate_exit_tb uc_invalidate_exit_tb_m68k
 #define embedder_restart_insn embedder_restart_insn_m68k
 #define uc_invalidate_exit_tb uc_invalidate_exit_tb_m68k

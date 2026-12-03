@@ -12,6 +12,7 @@ void cpu_list_unlock(void);
 
 void tcg_flush_softmmu_tlb(struct uc_struct *uc);
 void tcg_flush_physical_tlb(struct uc_struct *uc, uint64_t address, uint64_t size);
+void tcg_rearm_write_tlb(struct uc_struct *uc);
 
 enum device_endian {
     DEVICE_NATIVE_ENDIAN,

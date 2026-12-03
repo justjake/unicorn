@@ -5,6 +5,7 @@
 #define UNICORN_ARCH_POSTFIX _ppc
 #endif
 #define tcg_flush_physical_tlb tcg_flush_physical_tlb_ppc
+#define tcg_rearm_write_tlb tcg_rearm_write_tlb_ppc
 #define uc_invalidate_exit_tb uc_invalidate_exit_tb_ppc
 #define embedder_restart_insn embedder_restart_insn_ppc
 #define uc_invalidate_exit_tb uc_invalidate_exit_tb_ppc
