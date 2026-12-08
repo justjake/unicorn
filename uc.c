@@ -3356,7 +3356,7 @@ UNICORN_EXPORT
 uc_err uc_embedder_sync_code_tracking(uc_engine *uc)
 {
     UC_INIT(uc);
-    embedder_flush_tlb_flags(uc);
+    uc->tcg_rearm_write_tlb(uc);
     restore_jit_state(uc);
     return UC_ERR_OK;
 }

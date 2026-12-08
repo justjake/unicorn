@@ -5,6 +5,7 @@
 #define UNICORN_ARCH_POSTFIX _mips64
 #endif
 #define tcg_flush_physical_tlb tcg_flush_physical_tlb_mips64
+#define tcg_rearm_write_tlb tcg_rearm_write_tlb_mips64
 #define uc_invalidate_exit_tb uc_invalidate_exit_tb_mips64
 #define embedder_restart_insn embedder_restart_insn_mips64
 #define uc_invalidate_exit_tb uc_invalidate_exit_tb_mips64

@@ -5,6 +5,7 @@
 #define UNICORN_ARCH_POSTFIX _tricore
 #endif
 #define tcg_flush_physical_tlb tcg_flush_physical_tlb_tricore
+#define tcg_rearm_write_tlb tcg_rearm_write_tlb_tricore
 #define uc_invalidate_exit_tb uc_invalidate_exit_tb_tricore
 #define embedder_restart_insn embedder_restart_insn_tricore
 #define uc_invalidate_exit_tb uc_invalidate_exit_tb_tricore

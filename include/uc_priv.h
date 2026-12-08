@@ -430,6 +430,7 @@ struct uc_struct {
     uc_softfloat_initialize softfloat_initialize;
     uc_tcg_flush_tlb tcg_flush_tlb;
     void (*tcg_flush_physical_tlb)(struct uc_struct *, uint64_t, uint64_t);
+    void (*tcg_rearm_write_tlb)(struct uc_struct *);
     uc_invalidate_tb_t uc_invalidate_tb;
     uc_invalidate_ram_range_t uc_invalidate_ram_range;
     uc_gen_tb_t uc_gen_tb;

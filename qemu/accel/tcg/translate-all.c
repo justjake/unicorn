@@ -2111,10 +2111,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu,
         }
         if (new_watch) {
             /* Other virtual mappings of the same backing may already have
-               writable TLB entries. Keep the code caches when rearming. */
-            uc->embedder_keep_code_caches = true;
-            tlb_flush(cpu);
-            uc->embedder_keep_code_caches = false;
+               writable TLB entries. Preserve their guest translations. */
+            uc->tcg_rearm_write_tlb(uc);
         }
     }
     uc_embedder_translation_timing_complete(
